@@ -18,6 +18,7 @@ class OfferRequest(BaseModel):
     node_id: str = Field(..., description="Node asking for items")
     known: List[str] = Field(default_factory=list, max_length=100_000,
                              description="Prefixes (16 hex) of msg_id the node already has")
+    page: int = Field(1, ge=1, description="Page of this contact (1 = first request)")
 
 
 def _wire(request: Request, response: Response, request_body: int) -> int:
@@ -30,6 +31,8 @@ async def offer(request: Request, body: OfferRequest):
     peer = peer_id(request, body.node_id)
     items, saved = saf.offer(body.known, peer)
     items, more = saf.page(items)  # the rest in the next page of the same contact
+    if body.page > 1:
+        saved = 0  # on later pages "known" holds the items sent on the earlier ones - not a saving
     response = JSONResponse({"items": items, "more": more})
     inline = sum(wire.json_payload_size(i) for i in items)
     request_body = int(request.headers.get("content-length") or 0)

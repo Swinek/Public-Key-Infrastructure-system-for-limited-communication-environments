@@ -404,47 +404,64 @@ def enqueue_local(item: Dict[str, Any], content: Optional[bytes] = None) -> Dict
     return {**details, "msg_id": item["msg_id"], "announced_to": announced}
 
 
+WAN_TAKEN = "wan_taken"  # local mark of a csr item: a neighbour with a WAN link already has it (never sent on)
+
+
 def carries_requests() -> bool:
-    """True when a certificate request of another node waits here to be carried to the portal."""
-    return any(i["type"] == "csr" for i in queue())
+    """True when a certificate request (own or of another node) waits here and no neighbour with a WAN link
+    has taken it yet - only such a request is worth releasing to the other neighbours."""
+    return any(i["type"] == "csr" and not i.get(WAN_TAKEN) for i in queue())
+
+
+def _wan_state(peer_id: str) -> Tuple[bool, bool]:
+    """(the asking neighbour has a WAN link, another neighbour in range has one) - from the hello flags."""
+    import neighbours  # neighbours imports contact, contact is imported here
+    current = neighbours.current()
+    asking = next((n for n in current if n["id"] == peer_id), None)
+    return bool(asking and asking.get("wan")), any(n.get("wan") for n in current if n["id"] != peer_id)
 
 
 def withhold_requests_from(peer_id: str) -> bool:
     """Certificate requests go first only to a neighbour with a WAN link (flag in its hello, neighbours.py).
 
     A neighbour without WAN gets them only when no neighbour in range has a WAN link right now; when the last one
-    loses it or its link goes down, the requests are released (neighbours.release_withheld). The flag is not
-    authenticated - a lying neighbour can only delay a request while it is in range, never change it."""
-    import neighbours  # neighbours imports contact, contact is imported here
-    current = neighbours.current()
-    asking = next((n for n in current if n["id"] == peer_id), None)
-    if asking is not None and asking.get("wan"):
-        return False
-    return any(n.get("wan") for n in current if n["id"] != peer_id)
+    loses it or its link goes down, the requests are released (neighbours.release_withheld)."""
+    asking_wan, other_wan = _wan_state(peer_id)
+    return not asking_wan and other_wan
 
 
 def offer(known: Iterable[str], peer_id: str) -> Tuple[List[Dict[str, Any]], int]:
     """Items a neighbour does not have yet (message text inline, file content fetched separately).
 
-    Returns (items, saved_bytes): saved = payload of the items not sent because the neighbour already knew them
-    or because certificate requests are kept for a neighbour with a WAN link."""
+    Certificate requests: a neighbour with a WAN link gets them all, and every request it took (offered now or
+    already in its "known" list) is marked WAN_TAKEN - it hands it to the portal at once, so the request is not
+    offered to neighbours without WAN any more, not even after that neighbour leaves (no flood of a request that
+    has already reached the portal). A request nobody with WAN has taken goes to a neighbour without WAN only when
+    no neighbour in range has a WAN link. The flag is not authenticated: a lying neighbour can delay a request it
+    took until another neighbour with WAN comes, or until the node that made it gets WAN itself (enroll.py) -
+    it can never change it (signed CSR).
+
+    Returns (items, saved_bytes): saved = payload of the items not sent because the neighbour already knew them."""
     known = {str(k)[:ID_PREFIX] for k in known}
+    asking_wan, other_wan = _wan_state(peer_id)
+    result, saved, withheld = [], 0, 0
     with _LOCK:
         items = _purge_expired(_load("queue.json", []), _now())
+        for item in items:
+            if peer_id in item["hops"] or len(item["hops"]) >= config.P2P_MAX_HOPS:
+                continue
+            is_known = item["msg_id"][:ID_PREFIX] in known
+            if item["type"] == "csr":
+                if asking_wan:
+                    item[WAN_TAKEN] = True  # taken now or already held by a neighbour with WAN
+                elif not is_known and (item.get(WAN_TAKEN) or other_wan):
+                    withheld += 1
+                    continue
+            if is_known:
+                saved += _payload(item)
+                continue
+            result.append({k: v for k, v in item.items() if k != WAN_TAKEN})  # the mark is local, never sent
         _save("queue.json", items)
-    withhold = any(i["type"] == "csr" for i in items) and withhold_requests_from(peer_id)
-    result, saved, withheld = [], 0, 0
-    for item in items:
-        if peer_id in item["hops"] or len(item["hops"]) >= config.P2P_MAX_HOPS:
-            continue
-        if item["msg_id"][:ID_PREFIX] in known:
-            saved += _payload(item)
-            continue
-        if withhold and item["type"] == "csr":
-            saved += _payload(item)
-            withheld += 1
-            continue
-        result.append(item)
     if withheld:
         print(f"[SAF] {withheld} certificate request(s) kept for a neighbour with a WAN link, not offered to {peer_id}")
     # PKI data first: a short contact (or the first page) carries certificates and requests before messages and files.
@@ -453,7 +470,8 @@ def offer(known: Iterable[str], peer_id: str) -> Tuple[List[Dict[str, Any]], int
 
 
 def page(items: List[Dict[str, Any]], limit: Optional[int] = None) -> Tuple[List[Dict[str, Any]], bool]:
-    """First page of an offer: items in queue order up to `limit` bytes (at least one, so a page always moves on).
+    """First page of an offer: items in the order of `items` (offer: PKI data first) up to `limit` bytes - at least
+    one, so a page always moves on.
 
     Returns (page, more). The neighbour asks again in the same contact; its "known" list then holds the items it
     has just taken, so the next answer starts where this one ended."""
@@ -504,22 +522,27 @@ def exchange(peer: Dict[str, Any]) -> Dict[str, int]:
     counts = {"delivered": 0, "queued": 0, "duplicate": 0, "rejected": 0, "pages": 0}
     refused: Set[str] = set()  # rejected in this contact: listed as known, so the next page does not repeat them
     more = True
-    while more and counts["pages"] < MAX_PAGES:
-        request = {"node_id": config.NODE_ID, "known": sorted(set(known_prefixes()) | refused)}
-        fetched = wire.post_json(wire.peer_url(peer, "/api/saf/offer"), request, config.SAF_MAX_OFFER_BYTES)
-        answer = fetched.json()
-        items = answer.get("items", [])
-        if not isinstance(items, list):
-            raise SafError("odpowiedź offer bez listy items")
-        more = answer.get("more") is True and bool(items)  # an empty page with "more" would never end
-        counts["pages"] += 1
-        inline = sum(wire.json_payload_size(i) for i in items)
-        transfers.record("saf_offer", "in", peer["id"], wire.json_payload_size(request) + len(fetched.body) - inline,
-                         fetched.wire_bytes - inline, encoding="JSON",
-                         note=f"{len(items)} new item(s)" + (", more to come" if more else ""))
-        _take(peer, items, counts, refused)
-    if counts["queued"]:
-        contact.announce(f"saf-{counts['queued']}", exclude=peer["id"])
+    try:
+        while more and counts["pages"] < MAX_PAGES:
+            request = {"node_id": config.NODE_ID, "known": sorted(set(known_prefixes()) | refused),
+                       "page": counts["pages"] + 1}
+            fetched = wire.post_json(wire.peer_url(peer, "/api/saf/offer"), request, config.SAF_MAX_OFFER_BYTES)
+            answer = fetched.json()
+            items = answer.get("items", [])
+            if not isinstance(items, list):
+                raise SafError("odpowiedź offer bez listy items")
+            more = answer.get("more") is True and bool(items)  # an empty page with "more" would never end
+            counts["pages"] += 1
+            inline = sum(wire.json_payload_size(i) for i in items)
+            transfers.record("saf_offer", "in", peer["id"],
+                             wire.json_payload_size(request) + len(fetched.body) - inline,
+                             fetched.wire_bytes - inline, encoding="JSON",
+                             note=f"{len(items)} new item(s)" + (", more to come" if more else ""))
+            _take(peer, items, counts, refused)
+    finally:
+        # Also when the link breaks on a later page: items from the pages already taken are announced.
+        if counts["queued"]:
+            contact.announce(f"saf-{counts['queued']}", exclude=peer["id"])
     return counts
 
 

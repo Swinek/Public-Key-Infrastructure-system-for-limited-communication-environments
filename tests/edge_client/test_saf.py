@@ -175,9 +175,30 @@ def test_request_goes_first_only_to_neighbour_with_wan(node, monkeypatch):
     _neighbours_in_range(monkeypatch, wan_of_1=True)
     # Sąsiad bez WAN dostaje wiadomość, ale nie wniosek – ten czeka na client_1 z łączem WAN.
     items, saved = node.offer([], "client_4")
-    assert [i["type"] for i in items] == ["msg"] and saved == 300
-    # Sąsiad z WAN dostaje wniosek.
-    assert sorted(i["type"] for i in node.offer([], "client_1")[0]) == ["csr", "msg"]
+    assert [i["type"] for i in items] == ["msg"] and saved == 0  # wstrzymanie to nie oszczędność
+    assert node.carries_requests() is True  # nikt z WAN go jeszcze nie wziął
+    # Sąsiad z WAN dostaje wniosek; lokalny znacznik nie wychodzi poza węzeł.
+    offered = node.offer([], "client_1")[0]
+    assert sorted(i["type"] for i in offered) == ["csr", "msg"]
+    assert all(node.WAN_TAKEN not in i for i in offered)
+
+
+def test_request_taken_by_wan_neighbour_is_not_spread_after_it_leaves(node, monkeypatch):
+    node.accept(_csr_item(), b"x" * 300)
+    _neighbours_in_range(monkeypatch, wan_of_1=True)
+    node.offer([], "client_1")  # client_1 z WAN bierze wniosek i oddaje go do portalu
+    assert node.carries_requests() is False  # nie ma czego zwalniać
+    # client_1 traci WAN (nowe hello): wniosek nie trafia do client_4, bo już jest w drodze do portalu.
+    _neighbours_in_range(monkeypatch, wan_of_1=False)
+    assert node.offer([], "client_4")[0] == []
+
+
+def test_request_known_to_wan_neighbour_counts_as_taken(node, monkeypatch):
+    # Sąsiad z WAN ma już wniosek (od innego węzła): jest na jego liście known, więc też liczy się jako wzięty.
+    node.accept(_csr_item(), b"x" * 300)
+    _neighbours_in_range(monkeypatch, wan_of_1=True)
+    assert node.offer(["f" * 16], "client_1") == ([], 300)
+    assert node.carries_requests() is False
 
 
 def test_request_goes_to_all_when_no_neighbour_has_wan(node, monkeypatch):
@@ -272,3 +293,32 @@ def test_pki_items_are_offered_before_messages_and_files(node):
     items, _ = node.offer([], "client_4")
     # Wniosek idzie pierwszy, potem wiadomości w kolejności przyjęcia, plik na końcu.
     assert [(i["type"], i["msg_id"][:2]) for i in items] == [("csr", "c3"), ("msg", "b2"), ("msg", "d4"), ("file", "a1")]
+
+
+def test_items_from_earlier_pages_are_announced_when_the_link_breaks(node, monkeypatch):
+    wire = importlib.import_module("wire")
+    items = [_item(msg_id=f"{d:x}" * 32) for d in range(1, 4)]
+    calls = []
+
+    def post_json(url, payload, max_bytes):
+        calls.append(payload)
+        if len(calls) == 2:
+            raise wire.WireError("łącze zerwane w trakcie drugiej porcji")
+        body = json.dumps({"items": items[:1], "more": True}).encode()
+        return wire.Fetched(200, body, len(body) + 200)
+
+    monkeypatch.setattr(wire, "post_json", post_json)
+    with pytest.raises(wire.WireError):
+        node.exchange(NEIGHBOUR)
+    # Element z pierwszej porcji jest w kolejce i sąsiedzi zostali o nim powiadomieni.
+    assert [i["msg_id"] for i in node.queue()] == [items[0]["msg_id"]]
+    assert node.announced == ["client_1"]
+    assert [c["page"] for c in calls] == [1, 2]
+
+
+def test_later_pages_do_not_count_sent_items_as_saved(client, node):
+    node.accept(_item(msg_id="d" * 32))
+    for page, expected in ((1, len("hello")), (2, 0)):
+        client.post("/api/saf/offer", json={"node_id": "client_3", "known": ["d" * 16], "page": page})
+        offers = [e for e in importlib.import_module("transfers").entries() if e["kind"] == "saf_offer"]
+        assert offers[-1]["saved_bytes"] == expected

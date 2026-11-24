@@ -10,13 +10,19 @@ The verifier id in the signed message binds the proof to one verifier, so it can
 The initiator (POST /api/auth/peer) also checks that the peer's certificate belongs to the node it chose:
 app_N is the edge app of node client_N, so its certificate must have CN = client_N. A valid certificate of another
 node answering at that address is rejected.
+
+No signing on demand: /prove signs only for a verifier that has just authenticated itself here. A successful
+/verify returns a single-use session token bound to the CN of the verified certificate (valid CHALLENGE_TTL_SECONDS);
+/prove requires that token and a verifier app_N whose node client_N is that CN. Without it any app in app_net
+could make A sign B's nonce "for app_B" and present the result to B as A. Round 1 (the peer checks the initiator)
+therefore always comes before round 2 (the initiator checks the peer).
 """
 import base64
 import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import requests
 from cryptography import x509
@@ -33,10 +39,11 @@ from routers.pki import current_source, ensure_certificate
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication (edge apps)"])
 
-PEER_ID = re.compile(r"^app_\d+$")
+PEER_ID = re.compile(r"app_\d+")  # always with fullmatch ("$" would also accept a trailing newline)
 NONCE_BYTES = 32
 
 _challenges: Dict[str, float] = {}
+_sessions: Dict[str, Tuple[str, float]] = {}  # token -> (CN of the verified certificate, expiry)
 _lock = threading.Lock()
 
 
@@ -49,6 +56,7 @@ class VerifyRequest(BaseModel):
 class ProveRequest(BaseModel):
     nonce: str
     verifier: str
+    session: str = ""  # token from this app's /verify of that verifier (round 1)
 
 
 class PeerRequest(BaseModel):
@@ -101,6 +109,25 @@ def consume_challenge(nonce: str) -> bool:
     with _lock:
         expires = _challenges.pop(nonce, None)
     return expires is not None and expires >= time.monotonic()
+
+
+def open_session(cn: str) -> str:
+    """Single-use token for a peer that has just proven possession of the key of certificate `cn`."""
+    token = secrets.token_urlsafe(NONCE_BYTES)
+    now = time.monotonic()
+    with _lock:
+        for old, (_, expires) in list(_sessions.items()):
+            if expires < now:
+                del _sessions[old]
+        _sessions[token] = (cn, now + config.CHALLENGE_TTL_SECONDS)
+    return token
+
+
+def consume_session(token: str) -> Optional[str]:
+    """CN bound to the token if it was issued here, has not expired and was not used before."""
+    with _lock:
+        entry = _sessions.pop(token, None)
+    return entry[0] if entry is not None and entry[1] >= time.monotonic() else None
 
 
 def _common_name(cert: x509.Certificate) -> str:
@@ -172,18 +199,27 @@ def get_challenge():
 def post_verify(body: VerifyRequest):
     verdict = verify_proof(body.nonce, body.certificate, body.signature)
     print(f"[AUTH] Proof from {verdict['peer'] or '?'}: {'OK' if verdict['authenticated'] else 'REJECTED'} - {verdict['reason']}")
+    if verdict["authenticated"]:
+        verdict["session"] = open_session(verdict["peer"])  # lets this peer ask for our proof (round 2)
     return verdict
 
 
-@router.post("/prove", summary="Sign a verifier's nonce with the own private key")
+@router.post("/prove", summary="Sign the nonce of a verifier that has just authenticated itself here (round 2)")
 def post_prove(body: ProveRequest):
+    cn = consume_session(body.session) if body.session else None
+    if cn is None or not PEER_ID.fullmatch(body.verifier) or node_of(body.verifier) != cn:
+        # repr: a verifier with a newline must not forge an extra log line
+        print(f"[AUTH] Proof for {body.verifier!r} refused: no valid token of that verifier")
+        raise HTTPException(status_code=403, detail=(
+            f"Podpis tylko dla weryfikującego, który właśnie uwierzytelnił się u {config.APP_ID} "
+            f"(brak, wygasły lub cudzy token dla {body.verifier!r})."))
     return make_proof(body.nonce, body.verifier)
 
 
 @router.post("/peer", summary="Mutually authenticate with another edge app (e.g. app_2)")
 def authenticate_peer(body: PeerRequest):
     peer = body.peer.strip()
-    if not PEER_ID.match(peer) or peer == config.APP_ID:
+    if not PEER_ID.fullmatch(peer) or peer == config.APP_ID:
         raise HTTPException(status_code=400, detail=f"Niepoprawny partner '{peer}' (oczekiwane app_<N> inne niż {config.APP_ID}).")
     base = config.PEER_URL_TEMPLATE.format(peer=peer)
     # Everything needed to authenticate comes from this node's edge client (offline: the last taken copy).
@@ -198,15 +234,25 @@ def authenticate_peer(body: PeerRequest):
             json={"nonce": challenge["nonce"], "certificate": proof["certificate"], "signature": proof["signature"]},
             timeout=config.PEER_TIMEOUT,
         ).json()
+        if not isinstance(peer_verified_us, dict):
+            raise HTTPException(status_code=502, detail=f"{peer} zwrócił niepoprawną odpowiedź na dowód.")
+        session = peer_verified_us.pop("session", None)  # single use - not shown to the operator
 
-        # 2. We authenticate the peer: our nonce, its signature.
-        nonce = issue_challenge()
-        resp = requests.post(f"{base}/api/auth/prove", json={"nonce": nonce, "verifier": config.APP_ID},
-                             timeout=config.PEER_TIMEOUT)
+        # 2. We authenticate the peer: our nonce, its signature - possible only with the token from step 1.
+        resp, nonce = None, None
+        if peer_verified_us.get("authenticated") and session:
+            nonce = issue_challenge()
+            resp = requests.post(f"{base}/api/auth/prove",
+                                 json={"nonce": nonce, "verifier": config.APP_ID, "session": session},
+                                 timeout=config.PEER_TIMEOUT)
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail=f"Brak połączenia z {peer} w kanale edge app: {exc}")
 
-    if resp.ok:
+    if resp is None:
+        we_verified_peer = {"authenticated": False, "peer": None, "verdict": None,
+                            "reason": f"Runda 2 pominięta: {peer} nie uwierzytelnił nas w rundzie 1, "
+                                      f"więc nie podpisze naszego wyzwania."}
+    elif resp.ok:
         peer_proof = resp.json()
         we_verified_peer = verify_proof(nonce, peer_proof["certificate"], peer_proof["signature"],
                                         expected_node=node_of(peer))

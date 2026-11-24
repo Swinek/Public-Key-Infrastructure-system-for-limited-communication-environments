@@ -171,7 +171,8 @@ def discover(network: Optional[str] = None) -> List[str]:
 
 def release_withheld(exclude: Optional[str] = None) -> List[str]:
     """No neighbour with a WAN link any more: tell the other neighbours to pull the certificate requests
-    that were kept for that neighbour (saf.offer). Nothing is sent when no request is carried here."""
+    that were kept for that neighbour (saf.offer). Nothing is sent when no request waits here, or when every one
+    was already taken by a neighbour with WAN (it went on to the portal - spreading it would only waste the links)."""
     import saf  # saf imports this module
     if any(n.get("wan") for n in current()) or not saf.carries_requests():
         return []
