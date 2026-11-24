@@ -16,9 +16,10 @@ def ca():
 
 
 @pytest.fixture
-def messages(edge_app_env, monkeypatch):
+def messages(edge_app_env, monkeypatch, ca):
     monkeypatch.setenv("NODE_ID", "client_3")
     monkeypatch.setenv("APP_ID", "app_3")
+    monkeypatch.setenv("CA_FINGERPRINT", ca.fingerprint)
     return importlib.import_module("routers.messages")
 
 

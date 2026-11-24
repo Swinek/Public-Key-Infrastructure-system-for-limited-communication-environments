@@ -12,7 +12,8 @@ from tests.pki_factory import DAY, NOW, TestCA, der, pem
 
 
 @pytest.fixture
-def pki(edge_app_env):
+def pki(edge_app_env, monkeypatch, ca):
+    monkeypatch.setenv("CA_FINGERPRINT", ca.fingerprint)
     import pki
     return pki
 

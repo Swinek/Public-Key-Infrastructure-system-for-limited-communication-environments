@@ -248,7 +248,7 @@ def test_real_http_delta_chain_and_offline_app(node, monkeypatch, tmp_path):
         received.append(store)
         objects = store.revocations.objects()
     # Trzeci węzeł bez bazy dostał pakiet dwóch podpisanych obiektów zamiast nieużytecznej delty.
-    app = PkiStore(tmp_path / "app")
+    app = PkiStore(tmp_path / "app", ca.fingerprint)
     app.install_ca(der(ca.cert))
     bundle = next(data for meta, data in objects if meta["kind"] == "bundle")
     assert app.update_revocation(bundle, "bundle", expected=2)

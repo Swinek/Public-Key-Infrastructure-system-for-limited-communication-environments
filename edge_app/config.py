@@ -26,7 +26,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", _default_data))
 PKI_DIR = DATA_DIR / "pki"
 
 # Pinned SHA-256 fingerprint of the Root CA certificate (hex, colons allowed), set at installation.
-# Empty = trust on first install: the first installed CA is pinned in PKI_DIR and cannot be replaced later.
+# Empty = no Root CA is accepted (no trust on first use), the same as in the edge client.
 CA_FINGERPRINT = os.getenv("CA_FINGERPRINT", "")
 
 _default_static = "/app/static" if Path("/app/static").exists() else str(BASE_DIR / "static")

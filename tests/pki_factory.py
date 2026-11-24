@@ -58,6 +58,11 @@ class TestCA:
             .sign(self.key, hashes.SHA256())
         )
 
+    @property
+    def fingerprint(self) -> str:
+        """SHA-256 fingerprint of the CA certificate (hex) – the value pinned at deployment (CA_FINGERPRINT)."""
+        return self.cert.fingerprint(hashes.SHA256()).hex()
+
     def _aki(self) -> x509.AuthorityKeyIdentifier:
         return x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(self.ski)
 

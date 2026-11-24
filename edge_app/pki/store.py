@@ -1,8 +1,7 @@
 """Local PKI store of an edge node: Root CA certificate (pinned), own certificate and key, last CRL.
 
 Files in the store directory (DER - fewer bytes, same format as the portal sends):
-    ca.der        Root CA certificate
-    ca.pin        SHA-256 fingerprint of the CA pinned at the first install (when CA_FINGERPRINT is not set)
+    ca.der        Root CA certificate (accepted only when it matches CA_FINGERPRINT pinned at deployment)
     node.der      certificate of this node
     node_key.pem  private key of this node (mode 0600)
     crl.der       signed complete base CRL
@@ -26,7 +25,6 @@ from utils import atomic_write_bytes
 from pki.delta import effective_entries
 
 CA_FILE = "ca.der"
-PIN_FILE = "ca.pin"
 CERT_FILE = "node.der"
 KEY_FILE = "node_key.pem"
 CRL_FILE = "crl.der"
@@ -151,8 +149,12 @@ class PkiStore:
             return None
 
     def ca(self) -> Optional[x509.Certificate]:
+        """Stored Root CA, only if it matches the pinned fingerprint (no pin = no trusted CA)."""
         data = self._read(CA_FILE)
-        return None if data is None else x509.load_der_x509_certificate(data)
+        if data is None or not self._env_pin:
+            return None
+        ca = x509.load_der_x509_certificate(data)
+        return ca if fingerprint(ca) == self._env_pin else None
 
     def node_certificate(self) -> Optional[x509.Certificate]:
         data = self._read(CERT_FILE)
@@ -178,25 +180,22 @@ class PkiStore:
         return self.revocations.update(data, ca, kind, expected)
 
     def pinned_fingerprint(self) -> str:
-        """Fingerprint from the configuration, otherwise the one pinned at the first install."""
-        if self._env_pin:
-            return self._env_pin
-        data = self._read(PIN_FILE)
-        return "" if data is None else normalize_fingerprint(data.decode("ascii"))
+        """Fingerprint of the Root CA pinned at deployment (CA_FINGERPRINT); empty = none configured."""
+        return self._env_pin
 
     # ---- writing (verify first, then atomic write) -----------------------------------------
 
     def install_ca(self, data: bytes) -> x509.Certificate:
-        """Installs the Root CA. It must match the pinned fingerprint; without a pin the first CA gets pinned."""
+        """Installs the Root CA. It must match the fingerprint pinned at deployment; without a pin no CA is accepted."""
         ca = load_certificate(data)
         check_ca_certificate(ca)
         fp = fingerprint(ca)
         with self._lock:
             pin = self.pinned_fingerprint()
-            if pin and fp != pin:
-                raise PkiError(f"Fingerprint certyfikatu CA ({fp}) nie zgadza się z przypiętym ({pin}).")
             if not pin:
-                atomic_write_bytes(self.root / PIN_FILE, fp.encode("ascii") + b"\n")
+                raise PkiError("Brak przypiętego odcisku Root CA (CA_FINGERPRINT) – Edge app nie przyjmuje żadnego CA.")
+            if fp != pin:
+                raise PkiError(f"Fingerprint certyfikatu CA ({fp}) nie zgadza się z przypiętym ({pin}).")
             atomic_write_bytes(self.root / CA_FILE, ca.public_bytes(serialization.Encoding.DER))
         return ca
 

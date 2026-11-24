@@ -23,9 +23,10 @@ class _Response:
 
 
 @pytest.fixture
-def module(edge_app_env, monkeypatch):
+def module(edge_app_env, monkeypatch, ca):
     monkeypatch.setenv("NODE_ID", "client_1")
     monkeypatch.setenv("EDGE_CLIENT_URL", "http://client_1:8000")
+    monkeypatch.setenv("CA_FINGERPRINT", ca.fingerprint)
     return importlib.import_module("routers.pki")
 
 

@@ -17,8 +17,8 @@ def store_mod(edge_app_env):
 
 
 @pytest.fixture
-def store(store_mod, tmp_path):
-    return store_mod.PkiStore(tmp_path / "pki")
+def store(store_mod, tmp_path, ca):
+    return store_mod.PkiStore(tmp_path / "pki", ca.fingerprint)
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +69,22 @@ def test_configured_pin_accepts_matching_ca(store_mod, tmp_path, ca):
     assert not (store.root / "ca.pin").exists()  # pin pochodzi z konfiguracji
 
 
-def test_first_ca_is_pinned_and_cannot_be_replaced(store, store_mod, ca):
+def test_no_ca_without_pin(store_mod, tmp_path, ca):
+    """Bez CA_FINGERPRINT żadne CA nie jest przyjmowane (bez zaufania przy pierwszym użyciu)."""
+    store = store_mod.PkiStore(tmp_path / "pki")
+    with pytest.raises(store_mod.PkiError, match="CA_FINGERPRINT"):
+        store.install_ca(der(ca.cert))
+    assert store.ca() is None and not (store.root / "ca.der").exists()
+
+
+def test_stored_ca_without_matching_pin_is_not_trusted(store_mod, tmp_path, ca):
+    """CA zapisane wcześniej (np. przy innym pinie) nie jest używane, gdy nie pasuje do bieżącego pinu."""
+    store_mod.PkiStore(tmp_path / "pki", ca.fingerprint).install_ca(der(ca.cert))
+    assert store_mod.PkiStore(tmp_path / "pki").ca() is None
+    assert store_mod.PkiStore(tmp_path / "pki", TestCA("Other CA").fingerprint).ca() is None
+
+
+def test_pinned_ca_cannot_be_replaced(store, store_mod, ca):
     store.install_ca(der(ca.cert))
     store.install_ca(der(ca.cert))  # ponowna instalacja tego samego CA jest dozwolona
     with pytest.raises(store_mod.PkiError):
@@ -78,10 +93,12 @@ def test_first_ca_is_pinned_and_cannot_be_replaced(store, store_mod, ca):
 
 
 @pytest.mark.parametrize("kwargs", [{"ca_flag": False}, {"crl_sign": False}])
-def test_rejects_certificate_that_cannot_act_as_ca(store, store_mod, kwargs):
+def test_rejects_certificate_that_cannot_act_as_ca(store_mod, tmp_path, kwargs):
+    bad = TestCA(**kwargs)
+    store = store_mod.PkiStore(tmp_path / "pki", bad.fingerprint)
     with pytest.raises(store_mod.PkiError):
-        store.install_ca(der(TestCA(**kwargs).cert))
-    assert store.ca() is None and store.pinned_fingerprint() == ""
+        store.install_ca(der(bad.cert))
+    assert store.ca() is None
 
 
 def test_install_node_requires_ca(store, store_mod, node):

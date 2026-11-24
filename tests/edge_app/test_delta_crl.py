@@ -20,12 +20,12 @@ def test_delta_offline_and_restart(module, tmp_path):
     good, _ = ca.issue("good")
     base = ca.crl(number=1)
     delta = ca.crl(revoked=[revoked], number=3, delta_base=1)
-    store = PkiStore(tmp_path)
+    store = PkiStore(tmp_path, ca.fingerprint)
     store.install_ca(der(ca.cert))
     store.update_crl(der(base))
     assert store.update_revocation(der(delta), "delta", 3)
     assert store.crl() == base  # nie tworzymy fałszywej podpisanej pełnej listy
-    restarted = PkiStore(tmp_path)
+    restarted = PkiStore(tmp_path, ca.fingerprint)
     assert restarted.revocation_number() == 3
     assert verify(revoked, ca.cert, restarted.crl(), NOW, restarted.delta()).status == Status.REVOKED
     assert verify(good, ca.cert, restarted.crl(), NOW, restarted.delta()).status == Status.VALID
@@ -38,7 +38,7 @@ def test_delta_offline_and_restart(module, tmp_path):
 def test_delta_rejections_keep_state(module, tmp_path, case):
     from pki.store import PkiStore, PkiError
     ca = TestCA()
-    store = PkiStore(tmp_path)
+    store = PkiStore(tmp_path, ca.fingerprint)
     store.install_ca(der(ca.cert))
     if case != "missing":
         store.update_crl(der(ca.crl(number=2)))
@@ -58,7 +58,7 @@ def test_bundle_requires_both_signatures_and_roundtrips(module, tmp_path):
     from pki.store import PkiStore, PkiError
     ca = TestCA()
     base, delta = ca.crl(number=1), ca.crl(number=2, delta_base=1)
-    store = PkiStore(tmp_path)
+    store = PkiStore(tmp_path, ca.fingerprint)
     store.install_ca(der(ca.cert))
     assert store.update_revocation(module.encode_state(base, delta), "bundle")
     assert store.revocation_number() == 2
@@ -70,7 +70,7 @@ def test_bundle_requires_both_signatures_and_roundtrips(module, tmp_path):
 def test_delta_write_crash_keeps_signed_state(module, tmp_path, monkeypatch):
     from pki.store import PkiStore
     ca = TestCA()
-    store = PkiStore(tmp_path)
+    store = PkiStore(tmp_path, ca.fingerprint)
     store.install_ca(der(ca.cert))
     store.update_crl(der(ca.crl(number=1)))
     def crash(*args):
@@ -78,7 +78,7 @@ def test_delta_write_crash_keeps_signed_state(module, tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", crash)
     with pytest.raises(OSError):
         store.update_revocation(der(ca.crl(number=2, delta_base=1)), "delta")
-    assert PkiStore(tmp_path).revocation_number() == 1
+    assert PkiStore(tmp_path, ca.fingerprint).revocation_number() == 1
 
 
 def test_new_delta_replaces_previous_cumulative_delta(module, tmp_path):
@@ -87,7 +87,7 @@ def test_new_delta_replaces_previous_cumulative_delta(module, tmp_path):
     ca = TestCA()
     first, _ = ca.issue("one")
     second, _ = ca.issue("two")
-    store = PkiStore(tmp_path)
+    store = PkiStore(tmp_path, ca.fingerprint)
     store.install_ca(der(ca.cert))
     store.update_crl(der(ca.crl(number=2)))
     store.update_revocation(der(ca.crl([first], number=3, delta_base=1)), "delta")
@@ -101,7 +101,7 @@ def test_delta_freshness_uses_signed_delta_dates(module, tmp_path):
     from pki.verifier import verify, Status
     ca = TestCA()
     cert, _ = ca.issue("one")
-    store = PkiStore(tmp_path)
+    store = PkiStore(tmp_path, ca.fingerprint)
     store.install_ca(der(ca.cert))
     store.update_crl(der(ca.crl(number=1, this_update=NOW-timedelta(days=4), next_update=NOW-timedelta(days=2))))
     store.update_revocation(der(ca.crl(number=2, delta_base=1)), "delta")
