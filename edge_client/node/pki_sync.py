@@ -1,6 +1,8 @@
 """CRL and Root CA synchronisation on contact - one code for the portal (WAN) and for a radio neighbour.
 
 On every contact (contact.py) this node pulls from the peer:
+    0. nothing at all when the hello / hello-ack of this contact carries a CRL number not higher than the stored
+       one and the same node-certificate digest (neighbours.py, up_to_date) - recorded as a skipped summary
     1. GET /pki/summary                    small metadata: CA fingerprint, CRLNumber, sizes
     2. GET /pki/ca   only if this node has no CA yet and may take it from this peer (see below)
     3. GET /pki/crl  only if the peer's CRLNumber is higher than the stored one
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import zlib
 import hashlib
+import json
 import re
 import peer_state
 
@@ -279,8 +282,36 @@ def _sync_update(peer, info, store, target):
     return "stored" if stored else "same"
 
 
+def up_to_date(peer: Dict[str, Any]) -> bool:
+    """True when the hello / hello-ack that started this contact says the neighbour has nothing for this node:
+    its CRL is not newer than the stored one and it holds the same node certificates (neighbours.py).
+    Only a hint - when it lies, this node merely misses that neighbour's data until the next contact."""
+    versions = peer.get("versions")
+    if peer.get("kind") != contact.NEIGHBOUR or not isinstance(versions, dict):
+        return False
+    store = certs.get_store()
+    own = store.hello_state()
+    peer_crl = versions.get("crl")
+    return (store.ca() is not None and own["crl"] is not None and type(peer_crl) is int
+            and peer_crl <= own["crl"] and versions.get("nc") is not None and versions["nc"] == own["nc"])
+
+
+def _own_summary_size() -> int:
+    """Size of this node's own /pki/summary - the estimate of the summary the neighbour did not have to send."""
+    return len(json.dumps(certs.get_store().summary(), ensure_ascii=False, separators=(",", ":")).encode())
+
+
 def exchange(peer: Dict[str, Any]) -> Dict[str, Optional[str]]:
-    """Contact handler: summary, then the Root CA, the CRL and node certificates if this node needs them."""
+    """Contact handler: summary, then the Root CA, the CRL and node certificates if this node needs them.
+
+    Skipped when the hello of this contact shows the neighbour has the same (or an older) CRL and the same node
+    certificates: the summary would only confirm it."""
+    if up_to_date(peer):
+        versions = peer["versions"]  # not written to peer_state: an unauthenticated UDP packet, any id
+        transfers.record("summary", "in", peer["id"], status="skipped", saved_bytes=_own_summary_size(),
+                         encoding="JSON", number=versions["crl"],
+                         note="hello: CRL not newer, same node certificates")
+        return {"ca": "same", "crl": "same", "node_certs": "same"}
     summary = _summary(peer)
     result: Dict[str, Optional[str]] = {}
     errors: List[str] = []

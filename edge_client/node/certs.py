@@ -106,6 +106,15 @@ def key_fingerprint(public_key) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
+NC_DIGEST_HEX = 16  # 64 bits: a collision only delays a node certificate until the next change
+
+
+def node_certs_digest(known: Dict[str, str]) -> str:
+    """Short digest of CN -> serial of the node certificates held (the same set gives the same value)."""
+    data = json.dumps(sorted(known.items()), separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()[:NC_DIGEST_HEX]
+
+
 def common_name(cert: x509.Certificate) -> str:
     attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
     return attrs[0].value if attrs else ""
@@ -263,6 +272,14 @@ class CertStore:
         if own is not None:
             known[common_name(own)] = str(own.serial_number)
         return known
+
+    def hello_state(self) -> Dict[str, Any]:
+        """Versions carried in every hello / hello-ack (neighbours.py): the CRL number and a short digest of the
+        node certificates held here. A neighbour with the same versions does not need /pki/summary (pki_sync.py).
+        Both are only hints - nothing is stored on their basis, every object is still verified."""
+        if self.ca() is None:
+            return {"crl": None, "nc": None}
+        return {"crl": self.revocation_number(), "nc": node_certs_digest(self.node_certificates())}
 
     def node_certificate_der(self, cn: str) -> Optional[bytes]:
         own = self.certificate()

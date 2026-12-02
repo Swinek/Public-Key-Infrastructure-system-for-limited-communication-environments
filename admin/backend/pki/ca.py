@@ -19,10 +19,12 @@ PKI_DIR = Path(os.getenv("PKI_DIR", Path(__file__).resolve().parent.parent / "pk
 CA_KEY_PATH = PKI_DIR / "ca_private_key.pem"
 CA_CERT_PATH = PKI_DIR / "ca_certificate.pem"
 
-# Okres ważności CRL (nextUpdate - thisUpdate). Dłuższy niż okres ponownego podpisywania
-# (CRL_REISSUE_HOURS w pki/store.py), żeby węzeł odcięty na kilka dni miał nadal ważną listę.
+# Margines po wygaśnięciu certyfikatu, po którym jego wpis znika z CRL
+# (pod warunkiem, że wpis był już na liście wydanej po wygaśnięciu - expiry_crl_seen_at).
 CRL_EXPIRY_MARGIN_HOURS = max(0, int(os.getenv("CRL_EXPIRY_MARGIN_HOURS", "24")))
 
+# Okres ważności CRL (nextUpdate - thisUpdate). Dłuższy niż okres ponownego podpisywania
+# (CRL_REISSUE_HOURS w pki/store.py), żeby węzeł odcięty na kilka dni miał nadal ważną listę.
 CRL_VALIDITY_HOURS = int(os.getenv("CRL_VALIDITY_HOURS", "168"))
 
 # ECDSA P-256 + SHA-256 dla CA i certyfikatów (decyzja 2026-10-22: podpis ~72 B zamiast 512 B przy RSA-4096).
@@ -60,7 +62,7 @@ def _write_private_key(path: Path, data: bytes):
 
 
 def random_serial_number() -> int:
-    """64-bitowy losowy numer seryjny (63 bity, żeby w DER był dodatni i miał ≤ 8 bajtów)."""
+    """Losowy 63-bitowy numer seryjny (63 bity, żeby w DER był dodatni i miał ≤ 8 bajtów)."""
     return secrets.randbits(63) or 1
 
 
@@ -301,7 +303,8 @@ def generate_crl(revoked_records: list[dict], crl_number: int,
                  now: datetime | None = None) -> x509.CertificateRevocationList:
     """
     Signs a Certificate Revocation List (CRL) with the Root CA.
-    revoked_records: list of dicts with keys 'serial_number' (decimal str) and 'revoked_at' (datetime)
+    revoked_records: list of dicts with keys 'serial_number' (decimal str) and 'revoked_at' (datetime),
+        optionally 'valid_to' and 'expiry_crl_seen_at' (entry dropped after CRL_EXPIRY_MARGIN_HOURS)
     crl_number: monotonic CRLNumber (RFC 5280 §5.2.3), assigned by the caller (pki/store.py)
     """
     ca_private_key, ca_certificate = load_ca()

@@ -21,6 +21,12 @@ networks are internal), so it costs no extra packet. `client.sh internet on/off`
 hello on all its links, so the neighbours learn the change. saf.py uses the flag to give a carried
 certificate request first only to a neighbour with a WAN link. The flag is an unauthenticated hint: it decides
 only who gets a copy first, never whether a request is accepted.
+
+PKI versions: every hello / hello-ack also carries the sender's CRL number ("crl") and a 16-hex digest of the node
+certificates it holds ("nc", certs.node_certs_digest). The receiver skips GET /pki/summary in the contact started by
+this packet when it already has that CRL (or a newer one) and the same node certificates (pki_sync.py) - an
+unchanged link costs the two hello packets and the store-and-forward offer. Also only hints: a wrong value makes
+the node fetch a summary it did not need, or not fetch from this neighbour now; it never makes it store anything.
 """
 import ipaddress
 import json
@@ -39,6 +45,14 @@ _TABLE: Dict[str, Dict[str, Any]] = {}
 _started = False
 
 _P2P_NET = ipaddress.ip_network(config.P2P_CIDR)
+_SENT_CRL: Dict[str, Optional[int]] = {}  # P2P network -> CRL number put in the last hello sent on it
+MAX_ID_LENGTH = 64  # node id = CN of a node certificate (certs.NODE_CN)
+
+
+def _network_of(ip: str) -> Optional[str]:
+    """The P2P network of this node that contains `ip` (the link a packet came over)."""
+    addr = ipaddress.ip_address(ip)
+    return next((i["network"] for i in p2p_interfaces() if addr in ipaddress.ip_network(i["network"])), None)
 
 HELLO = "hello"
 HELLO_ACK = "hello-ack"
@@ -80,11 +94,30 @@ def wan_up() -> bool:
     return has_default_gateway()
 
 
+def versions() -> Dict[str, Any]:
+    """CRL number and node-certificate digest of this node for the hello (certs.CertStore.hello_state)."""
+    import certs  # lazy: the store reads files, the hello listener must start even if they are broken
+    try:
+        return certs.get_store().hello_state()
+    except Exception as exc:  # a hello without versions only means the neighbour asks for /pki/summary
+        print(f"[HELLO] PKI versions unavailable: {exc}")
+        return {"crl": None, "nc": None}
+
+
 def packet(kind: str) -> bytes:
     return json.dumps(
-        {"t": kind, "id": config.NODE_ID, "name": config.NODE_NAME, "port": config.PORT, "wan": wan_up()},
+        {"t": kind, "id": config.NODE_ID, "name": config.NODE_NAME, "port": config.PORT, "wan": wan_up(),
+         **versions()},
         separators=(",", ":"),
     ).encode()
+
+
+def _hint_crl(value: Any) -> Optional[int]:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _hint_nc(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and len(value) == 16 and all(c in "0123456789abcdef" for c in value) else None
 
 
 def handle_packet(data: bytes, src_ip: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -99,9 +132,10 @@ def handle_packet(data: bytes, src_ip: str, now: Optional[float] = None) -> Opti
         kind = msg["t"]
         node_id = str(msg["id"])
         port = int(msg.get("port", config.PORT))
-    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError, OverflowError):  # e.g. "port": 1e999
         return None
-    if kind not in (HELLO, HELLO_ACK) or node_id == config.NODE_ID:
+    if kind not in (HELLO, HELLO_ACK) or node_id == config.NODE_ID or not 0 < len(node_id) <= MAX_ID_LENGTH \
+            or not 0 < port < 65536:
         return None
     with _LOCK:
         entry = _TABLE.get(node_id)
@@ -110,8 +144,15 @@ def handle_packet(data: bytes, src_ip: str, now: Optional[float] = None) -> Opti
             _TABLE[node_id] = entry
         had_wan = entry.get("wan") is True
         wan = msg.get("wan") is True  # older nodes send no flag: no WAN assumed
-        entry.update({"name": str(msg.get("name") or node_id), "ip": src_ip, "port": port, "wan": wan})
-        return {**entry, "reply": kind == HELLO, "lost_wan": had_wan and not wan}
+        entry.update({"name": str(msg.get("name") or node_id), "ip": src_ip, "port": port, "wan": wan,
+                      "crl": _hint_crl(msg.get("crl")), "nc": _hint_nc(msg.get("nc"))})
+        # "versions": the sender's state at this very moment - valid only for the contact this packet starts
+        # (a later contact, e.g. after an announce, must not rely on what is stored in the table).
+        versions = {"crl": entry["crl"], "nc": entry["nc"]} if "crl" in msg else None
+        # For a hello-ack: the CRL number this node put in the hello it answers (None if unknown).
+        sent_crl = _SENT_CRL.get(_network_of(src_ip)) if kind == HELLO_ACK else None
+        return {**entry, "reply": kind == HELLO, "lost_wan": had_wan and not wan, "versions": versions,
+                "sent_crl": sent_crl}
 
 
 def current(interfaces: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, Any]]:
@@ -162,7 +203,10 @@ def discover(network: Optional[str] = None) -> List[str]:
         if network and iface["network"] != str(ipaddress.ip_network(network, strict=False)):
             continue
         try:
-            _send(packet(HELLO), iface["ip"], iface["broadcast"], broadcast=True)
+            payload = packet(HELLO)
+            with _LOCK:  # before sending: the hello-ack may come back at once
+                _SENT_CRL[iface["network"]] = _hint_crl(json.loads(payload).get("crl"))
+            _send(payload, iface["ip"], iface["broadcast"], broadcast=True)
             used.append(iface["ip"])
         except OSError as e:
             print(f"[HELLO] Send on {iface['ifname']} ({iface['ip']}) failed: {e}")
@@ -197,23 +241,30 @@ def _receive_loop() -> None:
         s.bind(("", config.HELLO_PORT))
         while True:
             data, (src_ip, _) = s.recvfrom(1024)
-            entry = handle_packet(data, src_ip)
-            if not entry:
-                continue
-            # Contact with this neighbour: the receiver of a hello and the receiver of the hello-ack
-            # each start their own exchange with the other (contact.py).
-            contact.on_neighbour(entry)
-            if entry["lost_wan"]:
-                release_withheld(exclude=entry["id"])
-            if not entry["reply"]:
-                continue
-            src = ipaddress.ip_address(src_ip)
-            local = next((i["ip"] for i in p2p_interfaces() if src in ipaddress.ip_network(i["network"])), None)
-            if local:
-                try:
-                    _send(packet(HELLO_ACK), local, src_ip)
-                except OSError as e:
-                    print(f"[HELLO] Ack to {src_ip} failed: {e}")
+            try:
+                _handle_received(data, src_ip)
+            except Exception as exc:  # one bad packet must never stop the listener (and with it all contacts)
+                print(f"[HELLO] Packet from {src_ip} dropped: {type(exc).__name__} ({exc})")
+
+
+def _handle_received(data: bytes, src_ip: str) -> None:
+    entry = handle_packet(data, src_ip)
+    if not entry:
+        return
+    # Contact with this neighbour: the receiver of a hello and the receiver of the hello-ack
+    # each start their own exchange with the other (contact.py).
+    contact.on_neighbour(entry)
+    if entry["lost_wan"]:
+        release_withheld(exclude=entry["id"])
+    if not entry["reply"]:
+        return
+    src = ipaddress.ip_address(src_ip)
+    local = next((i["ip"] for i in p2p_interfaces() if src in ipaddress.ip_network(i["network"])), None)
+    if local:
+        try:
+            _send(packet(HELLO_ACK), local, src_ip)
+        except OSError as e:
+            print(f"[HELLO] Ack to {src_ip} failed: {e}")
 
 
 def start() -> None:

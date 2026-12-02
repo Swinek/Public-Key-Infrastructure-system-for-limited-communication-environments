@@ -11,6 +11,9 @@ client_3 -> app_3:
     3. the edge client sends "<MARKER><envelope JSON>" as an ordinary P2P message
     4. every app opens what its edge client holds with its own private key           GET  /api/messages/inbox
        delivered here -> text; carried for another node -> only ciphertext and the reason
+    5. the user may clear the list                                                   DELETE /api/messages/inbox
+       only the view of this app: the edge client keeps its inbox and carries its queued copies on
+       (store-and-forward), so clearing the list never stops a message on its way
 
 Sign, then encrypt (as S/MIME): inside the ciphertext is {text, sender certificate, ECDSA signature by the sender's
 private key}. The signature covers sender | recipient | recipient's certificate serial | text, so a recipient
@@ -22,7 +25,7 @@ import base64
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 from cryptography import x509
@@ -36,6 +39,7 @@ import pki
 from pki import ecies
 from routers.auth import sign, signature_valid
 from routers.pki import ensure_certificate
+from utils import atomic_write_bytes
 
 router = APIRouter(prefix="/api/messages", tags=["Encrypted messages (over the radio links)"])
 
@@ -44,6 +48,8 @@ NODE_REF = re.compile(r"^(?:app_|client_)?(\d+)$")
 # The edge client carries up to 10 000 characters per message; the sender certificate and signature take ~1 KB,
 # base64 and the envelope fields ~1/3 more.
 MAX_TEXT_BYTES = 5000
+# msg_id of the messages hidden by "clear list" (DELETE /api/messages/inbox), kept in the app's own data.
+CLEARED_FILE = config.DATA_DIR / "messages_cleared.json"
 
 
 class SendRequest(BaseModel):
@@ -186,8 +192,9 @@ def _open(env: Envelope) -> Dict[str, Any]:
             **_check_sender(env, text, payload.get("certificate"), payload.get("signature"))}
 
 
-def _entry(env: Envelope, role: str, route: List[str], at: Optional[str]) -> Dict[str, Any]:
-    base = {"from": env.sender, "to": env.recipient, "role": role, "route": route, "at": at,
+def _entry(env: Envelope, role: str, route: List[str], at: Optional[str],
+           msg_id: Optional[str] = None) -> Dict[str, Any]:
+    base = {"msg_id": msg_id, "from": env.sender, "to": env.recipient, "role": role, "route": route, "at": at,
             "ciphertext": env.ciphertext}
     if role != "recipient" or env.recipient != config.NODE_ID:
         # Not for this node: only the recipient's key opens it, so nothing to try (and nothing went wrong).
@@ -244,8 +251,20 @@ def send_message(body: SendRequest):
     }
 
 
-@router.get("/inbox", summary="Envelopes held by this node's edge client, opened with the own private key if possible")
-def get_inbox():
+def _load_cleared() -> Set[str]:
+    try:
+        data = json.loads(CLEARED_FILE.read_text(encoding="utf-8"))
+        return {i for i in data if isinstance(i, str)} if isinstance(data, list) else set()
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError) as exc:
+        print(f"[MSG] Cannot read {CLEARED_FILE}: {exc}. Showing all messages.")
+        return set()
+
+
+def _held_envelopes() -> List[Tuple[Optional[str], Envelope, str, List[str], Optional[str]]]:
+    """(msg_id, envelope, role, route, time) of every envelope the edge client holds: delivered ones (newest first),
+    then the queued ones (sent from here or carried)."""
     inbox = _edge_client("GET", "/api/p2p/inbox")
     queue = _edge_client("GET", "/api/saf/queue")
     if not inbox.ok or not queue.ok:
@@ -255,10 +274,41 @@ def get_inbox():
     for msg in reversed(inbox.json().get("messages", [])):
         env = _envelope(msg.get("message"))
         if env is not None:
-            out.append(_entry(env, "recipient", msg.get("route") or [], msg.get("received_at")))
+            out.append((msg.get("msg_id"), env, "recipient", msg.get("route") or [], msg.get("received_at")))
     for item in queue.json().get("items", []):
         env = _envelope(item.get("message")) if item.get("type") == "msg" else None
         if env is not None:
             role = "sender" if env.sender == config.NODE_ID else "carrier"  # waiting here for a path / carried
-            out.append(_entry(env, role, item.get("hops") or [], item.get("created_at")))
+            out.append((item.get("msg_id"), env, role, item.get("hops") or [], item.get("created_at")))
+    return out
+
+
+def _refresh_if_newer_key(held) -> None:
+    """A message for another certificate of this node: the edge client may already hold a new certificate + key
+    (renewal) that this app has not taken yet - take them before opening, as sending and authentication do."""
+    own = pki.get_store().node_certificate()
+    own_serial = None if own is None else str(own.serial_number)
+    if any(role == "recipient" and env.recipient == config.NODE_ID and env.recipient_serial != own_serial
+           for _, env, role, _, _ in held):
+        try:
+            ensure_certificate()
+        except HTTPException as exc:  # nothing to take: the envelope says why it cannot be opened
+            print(f"[MSG] Cannot take the certificate from the edge client: {exc.detail}")
+
+
+@router.get("/inbox", summary="Envelopes held by this node's edge client, opened with the own private key if possible")
+def get_inbox():
+    cleared = _load_cleared()
+    held = [h for h in _held_envelopes() if h[0] not in cleared]
+    _refresh_if_newer_key(held)
+    out = [_entry(env, role, route, at, msg_id) for msg_id, env, role, route, at in held]
     return {"app_id": config.APP_ID, "node_id": config.NODE_ID, "messages": out}
+
+
+@router.delete("/inbox", summary="Clear the message list of this app (the edge client keeps and carries its copies)")
+def clear_inbox():
+    # Only the ids held now: a message that arrives later is shown, and the file never outgrows the list.
+    ids = sorted({msg_id for msg_id, *_ in _held_envelopes() if msg_id})
+    atomic_write_bytes(CLEARED_FILE, json.dumps(ids).encode())
+    print(f"[MSG] Message list cleared ({len(ids)} hidden)")
+    return {"app_id": config.APP_ID, "cleared": len(ids)}

@@ -57,3 +57,51 @@ def test_message_for_the_previous_certificate_says_so(messages, ca):
     entry = messages._entry(_envelope(messages, old), "recipient", [], None)
     assert entry["readable"] is False
     assert "poprzedniego certyfikatu" in entry["reason"] and str(old.serial_number) in entry["reason"]
+
+
+class _Resp:
+    def __init__(self, data):
+        self.ok, self._data = True, data
+
+    def json(self):
+        return self._data
+
+
+def test_inbox_takes_renewed_certificate_before_opening(messages, ca, monkeypatch):
+    """Edge client ma już nowy certyfikat i klucz (odnowienie), Edge app jeszcze stary: wiadomość zaszyfrowana
+    dla nowego certyfikatu otwiera się po pobraniu go z Edge clienta, a nie ląduje jako nieczytelna."""
+    old, old_key = ca.issue("client_3")
+    new, new_key = ca.issue("client_3")
+    _install(messages, ca, old, old_key)
+    text = messages.MARKER + _envelope(messages, new).model_dump_json()
+    inbox = [{"msg_id": "a1", "message": text, "route": ["client_1", "client_3"]}]
+    monkeypatch.setattr(messages, "_edge_client",
+                        lambda method, path, **kw: _Resp({"messages": inbox} if "inbox" in path else {"items": []}))
+    taken = []
+    monkeypatch.setattr(messages, "ensure_certificate",
+                        lambda: taken.append(True) or _install(messages, ca, new, new_key))
+
+    entry = messages.get_inbox()["messages"][0]
+    assert taken == [True]
+    assert entry["readable"] is True  # otwarta nowym kluczem (nadawca bez podpisu w tym teście)
+    assert messages.get_inbox()["messages"][0]["readable"] is True and taken == [True]  # klucz już aktualny
+
+
+def test_clear_hides_listed_messages_only(messages, ca, monkeypatch):
+    cert, key = ca.issue("client_3")
+    _install(messages, ca, cert, key)
+    other, _ = ca.issue("client_2")
+    text = lambda env: messages.MARKER + env.model_dump_json()
+    inbox = [{"msg_id": "a1", "message": text(_envelope(messages, cert)), "route": ["client_1", "client_3"]}]
+    queue = [{"msg_id": "b2", "type": "msg", "message": text(_envelope(messages, other, recipient="client_2"))}]
+    monkeypatch.setattr(messages, "_edge_client",
+                        lambda method, path, **kw: _Resp({"messages": inbox} if "inbox" in path else {"items": queue}))
+
+    assert [m["msg_id"] for m in messages.get_inbox()["messages"]] == ["a1", "b2"]
+    assert messages.clear_inbox()["cleared"] == 2
+    assert messages.get_inbox()["messages"] == []
+
+    # nowa wiadomość po wyczyszczeniu jest widoczna; kopie u Edge clienta zostają nietknięte
+    inbox.append({"msg_id": "c3", "message": text(_envelope(messages, cert)), "route": []})
+    assert [m["msg_id"] for m in messages.get_inbox()["messages"]] == ["c3"]
+    assert len(inbox) == 2 and len(queue) == 1

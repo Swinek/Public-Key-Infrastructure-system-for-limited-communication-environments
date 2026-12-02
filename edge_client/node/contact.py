@@ -54,8 +54,11 @@ def portal_peer() -> Dict[str, Any]:
 
 def neighbour_peer(entry: Dict[str, Any]) -> Dict[str, Any]:
     port = entry.get("port", config.PORT)
-    return {"kind": NEIGHBOUR, "id": entry["id"], "name": entry.get("name"), "ip": entry["ip"],
+    peer = {"kind": NEIGHBOUR, "id": entry["id"], "name": entry.get("name"), "ip": entry["ip"],
             "url": f"http://{entry['ip']}:{port}"}
+    if entry.get("versions") is not None:
+        peer["versions"] = dict(entry["versions"])  # only from the hello / hello-ack that starts this contact
+    return peer
 
 
 def _run(event: Dict[str, Any], peer: Dict[str, Any], handlers: List[Handler]) -> None:
@@ -76,6 +79,9 @@ def _run(event: Dict[str, Any], peer: Dict[str, Any], handlers: List[Handler]) -
                     _BUSY.discard(peer["id"])
                     break
                 _PENDING.discard(peer["id"])  # triggered again while running: one more round
+            # The versions from the hello describe the neighbour at the start of the contact only; the trigger of
+            # this extra round (e.g. an announce of a CRL got from WAN meanwhile) means they may be stale.
+            peer = {k: v for k, v in peer.items() if k != "versions"}
     except BaseException:
         with _LOCK:
             _BUSY.discard(peer["id"])
@@ -122,6 +128,15 @@ def on_wan(wait: bool = False) -> Dict[str, Any]:
 def on_neighbour(entry: Dict[str, Any]) -> Dict[str, Any]:
     event = trigger(neighbour_peer(entry))
     pending = peer_state.read().get(entry["id"], {}).get("pending")
+    sent = entry.get("sent_crl")
+    if (pending is not None and entry.get("versions") is not None and entry.get("reply") is False
+            and sent is not None and pending <= sent):
+        # A hello-ack answers this node's hello, which already carried a CRL number >= the pending one, so the
+        # neighbour pulls it by itself - an announce would only start a second round. Kept when the CRL was stored
+        # after that hello was sent (the neighbour has not seen its number) and after a received hello (the
+        # hello-ack carrying the number may be lost). `pending` itself is cleared only by the neighbour's
+        # /pki/ack (after it verified and stored the CRL), never by an unauthenticated hello.
+        pending = None
     if pending is not None:
         threading.Thread(target=_announce_to, args=(entry, f"crl-{pending}"), daemon=True).start()
     return event

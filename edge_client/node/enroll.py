@@ -70,7 +70,17 @@ def _install(peer: Dict[str, Any], serial: str) -> bool:
                      note=None if installed else "not issued for the pending key")
     if installed:
         print(f"[ENROLL] certificate {serial} installed (previous one replaced)")
+        announce_own_certificate()
     return installed
+
+
+def announce_own_certificate() -> None:
+    """The CA revokes the previous certificate, and the CRL saying so reaches the neighbours at once (announce
+    crl-N). The new certificate must follow just as fast: until a neighbour holds it, its edge app sees only the
+    revoked one and refuses to encrypt for this node. The announce makes them pull it (pki_sync.py)."""
+    current = certs.get_store().certificate()
+    if current is not None:
+        contact.announce(f"node-cert-{current.serial_number}")
 
 
 def relay(store: certs.CertStore) -> Optional[str]:

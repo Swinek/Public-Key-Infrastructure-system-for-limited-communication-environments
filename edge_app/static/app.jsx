@@ -40,6 +40,18 @@ function SecretMessages({ appId }) {
 
   useEffect(() => { loadInbox(); }, []);
 
+  // Hides the listed messages in this app only: the edge client keeps them and carries queued copies on.
+  const clearInbox = async () => {
+    if (!window.confirm("Clear the message list? Messages on their way are still delivered.")) return;
+    try {
+      const res = await fetch("/api/messages/inbox", { method: "DELETE" });
+      if (!res.ok) setSendResult({ error: errorText(await res.json()) });
+    } catch (err) {
+      setSendResult({ error: `Connection error: ${err.message}` });
+    }
+    loadInbox();
+  };
+
   const handleSend = async (e) => {
     e.preventDefault();
     setBusy(true);
@@ -77,12 +89,16 @@ function SecretMessages({ appId }) {
 
       <div className="flex items-center justify-between mt-5 mb-2">
         <h3 className="text-xs font-semibold text-slate-700">Held by this node</h3>
-        <button onClick={loadInbox} className="text-xs text-indigo-600 hover:underline cursor-pointer">Refresh</button>
+        <div className="flex gap-3">
+          <button onClick={clearInbox} disabled={inbox.length === 0}
+            className="text-xs text-rose-600 hover:underline cursor-pointer disabled:opacity-40 disabled:no-underline disabled:cursor-default">Clear</button>
+          <button onClick={loadInbox} className="text-xs text-indigo-600 hover:underline cursor-pointer">Refresh</button>
+        </div>
       </div>
       {inbox.length === 0 && <div className="text-xs text-slate-400">No messages.</div>}
       <div className="space-y-2">
         {inbox.map((m, i) => (
-          <div key={i} className={`p-3 rounded-lg text-xs border ${m.readable ? (m.sender_verified ? "bg-emerald-50 border-emerald-200" : "bg-rose-50 border-rose-200") : "bg-slate-50 border-slate-200"}`}>
+          <div key={m.msg_id || i} className={`p-3 rounded-lg text-xs border ${m.readable ? (m.sender_verified ? "bg-emerald-50 border-emerald-200" : "bg-rose-50 border-rose-200") : "bg-slate-50 border-slate-200"}`}>
             <div className="text-slate-500 mb-1">{m.from} → {m.to} · {m.role}{m.route?.length ? ` · ${m.route.join(" → ")}` : ""}</div>
             {m.readable
               ? <>

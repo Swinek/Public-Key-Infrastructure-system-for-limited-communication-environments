@@ -103,6 +103,21 @@ def test_operator_request_is_sent_and_installed_after_approval(node, portal):
     assert node.exchange(PORTAL) is None  # ważny certyfikat – nic do zrobienia
 
 
+def test_installed_certificate_is_announced_to_the_neighbours(node, portal, monkeypatch):
+    """CA odwołuje poprzedni certyfikat i ta CRL od razu idzie do sąsiadów - nowy certyfikat musi iść równie
+    szybko, inaczej Edge app sąsiada widzi tylko odwołany i nie zaszyfruje wiadomości do tego węzła."""
+    announced = []
+    contact = importlib.import_module("contact")
+    monkeypatch.setattr(contact, "announce", lambda reason, exclude=None, wait=False: announced.append(reason) or [])
+    _file()
+    node.exchange(PORTAL)
+    assert announced == []  # wniosek wysłany, certyfikatu jeszcze nie ma
+
+    cert = portal.approve()
+    assert node.exchange(PORTAL) == "installed"
+    assert announced == [f"node-cert-{cert.serial_number}"]
+
+
 def test_private_key_never_leaves_the_node(node, portal):
     _file()
     node.exchange(PORTAL)

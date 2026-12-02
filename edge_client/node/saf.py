@@ -304,6 +304,8 @@ def _install_cert(item: Dict[str, Any], content: bytes, route: List[str]) -> Dic
         installed = False
     if installed:
         print(f"[SAF DELIVERED] own certificate via {' -> '.join(route)} installed (previous one replaced)")
+        import enroll  # enroll imports this module
+        enroll.announce_own_certificate()  # the carrier too: it carried the item, not a node certificate
     return {"status": "INSTALLED" if installed else "NOT_OURS", "route": route}
 
 
